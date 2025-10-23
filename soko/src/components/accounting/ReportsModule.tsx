@@ -6,7 +6,7 @@ import { DatePickerWithRange } from "@/components/ui/date-range-picker";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Download, FileSpreadsheet, FileText, Loader2 } from "lucide-react";
 import { toast } from "sonner";
-import { exportToExcel, exportToCSV } from "@/utils/exportUtils";
+import * as XLSX from 'xlsx';
 import { supabase } from "@/integrations/supabase/client";
 import { DateRange } from "react-day-picker";
 import { format } from "date-fns";
@@ -70,7 +70,6 @@ export const ReportsModule: React.FC = () => {
   const {
     data: reportData,
     isLoading,
-    refetch,
   } = useQuery({
     queryKey: ["report-data", selectedReport, dateRange],
     queryFn: async () => {
@@ -87,7 +86,6 @@ export const ReportsModule: React.FC = () => {
               ? "issue_date"
               : "created_at";
         
-        // Prevent querying future dates
         const fromDate = dateRange.from > new Date() ? new Date() : dateRange.from;
         query = query.gte(dateField, format(fromDate, "yyyy-MM-dd"));
       }
@@ -100,7 +98,6 @@ export const ReportsModule: React.FC = () => {
               ? "issue_date"
               : "created_at";
         
-        // Prevent querying future dates
         const toDate = dateRange.to > new Date() ? new Date() : dateRange.to;
         query = query.lte(dateField, format(toDate, "yyyy-MM-dd"));
       }
@@ -119,7 +116,6 @@ export const ReportsModule: React.FC = () => {
       let from = range.from;
       let to = range.to;
 
-      // Prevent selecting future dates
       if (from && from > today) {
         toast.error('Cannot select future dates for reports');
         return;
@@ -136,44 +132,127 @@ export const ReportsModule: React.FC = () => {
   };
 
   const formatCellValue = (value: any, key: string) => {
+    if (!value && value !== 0) return '-';
+    
     // Format dates
     if (key.includes('date') || key === 'created_at') {
       try {
-        return value ? format(new Date(value), 'MMM dd, yyyy') : '-';
+        return format(new Date(value), 'MMM dd, yyyy');
       } catch (e) {
-        return value || '-';
+        return value;
       }
     }
     
     // Format amounts
     if (key.includes('amount') || key.includes('total')) {
-      return typeof value === 'number' ? `KSh ${value.toFixed(2)}` : value || '-';
+      const num = typeof value === 'number' ? value : parseFloat(value);
+      return isNaN(num) ? value : `KSh ${num.toFixed(2)}`;
     }
     
-    return value || '-';
+    return value;
   };
 
-  const handleExport = useCallback(
-    async (exportFormat: "excel" | "csv") => {
-      if (!reportConfig || !reportData || reportData.length === 0) {
-        toast.error("No data to export");
-        return;
-      }
+  const handleExportExcel = useCallback(async () => {
+    if (!reportConfig || !reportData || reportData.length === 0) {
+      toast.error("No data to export");
+      return;
+    }
 
-      setIsExporting(true);
-      try {
-        // Ensure we don't include future dates in export
-        const effectiveFromDate = dateRange?.from && dateRange.from > new Date() 
-          ? new Date() 
-          : dateRange?.from;
-        const effectiveToDate = dateRange?.to && dateRange.to > new Date() 
-          ? new Date() 
-          : dateRange?.to;
+    setIsExporting(true);
+    try {
+      console.log('Starting Excel export...', { dataLength: reportData.length });
 
-        // Format data for export
-        const formattedData = reportData.map(row => {
-          const formatted: any = {};
-          reportConfig.columns.forEach(col => {
+      // Prepare worksheet data
+      const worksheetData = [
+        // Header row
+        reportConfig.columns.map(col => col.header),
+        // Data rows
+        ...reportData.map(row => 
+          reportConfig.columns.map(col => {
+            let value = row[col.key];
+            
+            // Format dates
+            if (col.key.includes('date') || col.key === 'created_at') {
+              try {
+                value = value ? format(new Date(value), 'MMM dd, yyyy') : '';
+              } catch (e) {
+                value = value || '';
+              }
+            }
+            
+            // Format amounts - keep as numbers for Excel
+            if (col.key.includes('amount') || col.key.includes('total')) {
+              value = typeof value === 'number' ? value : (value || 0);
+            }
+            
+            return value || '';
+          })
+        )
+      ];
+
+      console.log('Worksheet data prepared', { rows: worksheetData.length });
+
+      // Create workbook and worksheet
+      const workbook = XLSX.utils.book_new();
+      const worksheet = XLSX.utils.aoa_to_sheet(worksheetData);
+      
+      // Set column widths
+      worksheet['!cols'] = reportConfig.columns.map(col => ({ wch: col.width || 15 }));
+      
+      // Add worksheet to workbook
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'Report');
+
+      // Generate filename with .xlsx extension
+      const filename = `${reportConfig.id}_report_${format(new Date(), 'yyyy-MM-dd')}.xlsx`;
+      console.log('Generating Excel file:', filename);
+
+      // Write to binary string then create blob for better browser compatibility
+      const excelBuffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' });
+      const blob = new Blob([excelBuffer], { 
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' 
+      });
+      
+      // Create download link
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename; // Explicitly set filename with extension
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      
+      // Cleanup
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      
+      toast.success(`Report exported as ${filename}`);
+      console.log('Excel export completed successfully');
+    } catch (error) {
+      console.error("Excel export error:", error);
+      toast.error(`Failed to export Excel: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setIsExporting(false);
+    }
+  }, [reportConfig, reportData]);
+
+  const handleExportCSV = useCallback(async () => {
+    if (!reportConfig || !reportData || reportData.length === 0) {
+      toast.error("No data to export");
+      return;
+    }
+
+    setIsExporting(true);
+    try {
+      console.log('Starting CSV export...', { dataLength: reportData.length });
+
+      // Create CSV content with BOM for Excel compatibility
+      const BOM = '\uFEFF';
+      const csvRows = [
+        // Header row
+        reportConfig.columns.map(col => col.header).join(','),
+        // Data rows
+        ...reportData.map(row => 
+          reportConfig.columns.map(col => {
             let value = row[col.key];
             
             // Format dates
@@ -187,45 +266,50 @@ export const ReportsModule: React.FC = () => {
             
             // Format amounts
             if (col.key.includes('amount') || col.key.includes('total')) {
-              value = typeof value === 'number' ? value.toFixed(2) : value || '0.00';
+              value = typeof value === 'number' ? value.toFixed(2) : (value || '0.00');
             }
             
-            formatted[col.header] = value || '';
-          });
-          return formatted;
-        });
+            // Escape commas and quotes for CSV
+            const strValue = String(value || '');
+            if (strValue.includes(',') || strValue.includes('"') || strValue.includes('\n')) {
+              return `"${strValue.replace(/"/g, '""')}"`;
+            }
+            return strValue;
+          }).join(',')
+        )
+      ];
 
-        const exportData = {
-          title: reportConfig.name,
-          subtitle:
-            effectiveFromDate && effectiveToDate
-              ? `Period: ${format(effectiveFromDate, "MMM dd, yyyy")} - ${format(effectiveToDate, "MMM dd, yyyy")}`
-              : `Generated: ${format(new Date(), "MMM dd, yyyy")}`,
-          data: formattedData,
-          columns: reportConfig.columns.map(col => ({
-            key: col.header,
-            header: col.header,
-            width: col.width || 15
-          })),
-          filename: `${reportConfig.id}_${format(new Date(), "yyyy-MM-dd")}`,
-        };
+      const csvContent = BOM + csvRows.join('\n');
+      console.log('CSV content prepared', { rows: csvRows.length });
 
-        if (exportFormat === "excel") {
-          exportToExcel(exportData);
-          toast.success(`Report exported as Excel (.xlsx)`);
-        } else {
-          exportToCSV(exportData);
-          toast.success(`Report exported as CSV`);
-        }
-      } catch (error) {
-        console.error("Export error:", error);
-        toast.error(`Failed to export report: ${error}`);
-      } finally {
-        setIsExporting(false);
-      }
-    },
-    [reportConfig, reportData, dateRange],
-  );
+      // Generate filename with .csv extension
+      const filename = `${reportConfig.id}_report_${format(new Date(), 'yyyy-MM-dd')}.csv`;
+      console.log('Generating CSV file:', filename);
+
+      // Create blob with proper MIME type
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      
+      link.href = url;
+      link.download = filename; // Explicitly set filename with extension
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      
+      // Cleanup
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      
+      toast.success(`Report exported as ${filename}`);
+      console.log('CSV export completed successfully');
+    } catch (error) {
+      console.error("CSV export error:", error);
+      toast.error(`Failed to export CSV: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setIsExporting(false);
+    }
+  }, [reportConfig, reportData]);
 
   return (
     <div className="space-y-6">
@@ -281,7 +365,7 @@ export const ReportsModule: React.FC = () => {
           <CardContent className="space-y-2">
             <Button
               className="w-full"
-              onClick={() => handleExport("excel")}
+              onClick={handleExportExcel}
               disabled={isExporting || isLoading || !reportData?.length}
             >
               {isExporting ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <FileSpreadsheet className="h-4 w-4 mr-2" />}
@@ -290,7 +374,7 @@ export const ReportsModule: React.FC = () => {
             <Button
               className="w-full"
               variant="outline"
-              onClick={() => handleExport("csv")}
+              onClick={handleExportCSV}
               disabled={isExporting || isLoading || !reportData?.length}
             >
               {isExporting ? (
@@ -308,45 +392,127 @@ export const ReportsModule: React.FC = () => {
         <CardHeader>
           <CardTitle>Report Preview</CardTitle>
           <CardDescription>
-            {isLoading ? "Loading data..." : `${reportData?.length || 0} records found`}
+            {isLoading 
+              ? "Loading data..." 
+              : reportData && reportData.length > 0
+                ? `${reportData.length} record${reportData.length !== 1 ? 's' : ''} found • Showing first ${Math.min(reportData.length, 100)}`
+                : "No records found"}
           </CardDescription>
         </CardHeader>
         <CardContent>
           {isLoading ? (
-            <div className="flex items-center justify-center py-8">
-              <Loader2 className="h-8 w-8 animate-spin" />
+            <div className="flex flex-col items-center justify-center py-12 space-y-4">
+              <Loader2 className="h-10 w-10 animate-spin text-primary" />
+              <p className="text-sm text-muted-foreground">Loading report data...</p>
             </div>
-          ) : reportData && reportData.length > 0 ? (
-            <div className="border rounded-lg overflow-auto max-h-[500px]">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    {reportConfig?.columns.map((col) => (
-                      <TableHead key={col.key}>{col.header}</TableHead>
-                    ))}
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {reportData.slice(0, 100).map((row, idx) => (
-                    <TableRow key={idx}>
-                      {reportConfig?.columns.map((col) => (
-                        <TableCell key={col.key}>
-                          {formatCellValue(row[col.key], col.key)}
-                        </TableCell>
-                      ))}
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-              {reportData.length > 100 && (
-                <div className="text-center py-4 text-sm text-muted-foreground border-t">
-                  Showing first 100 of {reportData.length} records. Export to see all data.
-                </div>
-              )}
+          ) : !reportData || reportData.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-12 space-y-4">
+              <div className="rounded-full bg-muted p-4">
+                <FileText className="h-8 w-8 text-muted-foreground" />
+              </div>
+              <div className="text-center space-y-2">
+                <p className="font-medium">No data available</p>
+                <p className="text-sm text-muted-foreground max-w-sm">
+                  No records found for the selected criteria. Try adjusting your report type or date range filters.
+                </p>
+              </div>
             </div>
           ) : (
-            <div className="text-center py-8 text-muted-foreground">
-              No data available for the selected criteria. Try adjusting your filters.
+            <div className="space-y-4">
+              {/* Summary Stats */}
+              {reportConfig?.id === 'sales' && (
+                <div className="grid grid-cols-2 md:grid-cols-3 gap-4 p-4 bg-muted/50 rounded-lg">
+                  <div>
+                    <p className="text-xs text-muted-foreground">Total Sales</p>
+                    <p className="text-lg font-semibold">
+                      KSh {reportData.reduce((sum, row) => sum + (parseFloat(row.total_amount) || 0), 0).toFixed(2)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-muted-foreground">Transactions</p>
+                    <p className="text-lg font-semibold">{reportData.length}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-muted-foreground">Avg. Sale</p>
+                    <p className="text-lg font-semibold">
+                      KSh {(reportData.reduce((sum, row) => sum + (parseFloat(row.total_amount) || 0), 0) / reportData.length).toFixed(2)}
+                    </p>
+                  </div>
+                </div>
+              )}
+              {reportConfig?.id === 'expenses' && (
+                <div className="grid grid-cols-2 md:grid-cols-3 gap-4 p-4 bg-muted/50 rounded-lg">
+                  <div>
+                    <p className="text-xs text-muted-foreground">Total Expenses</p>
+                    <p className="text-lg font-semibold">
+                      KSh {reportData.reduce((sum, row) => sum + (parseFloat(row.amount) || 0), 0).toFixed(2)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-muted-foreground">Total Items</p>
+                    <p className="text-lg font-semibold">{reportData.length}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-muted-foreground">Avg. Expense</p>
+                    <p className="text-lg font-semibold">
+                      KSh {(reportData.reduce((sum, row) => sum + (parseFloat(row.amount) || 0), 0) / reportData.length).toFixed(2)}
+                    </p>
+                  </div>
+                </div>
+              )}
+              {reportConfig?.id === 'invoices' && (
+                <div className="grid grid-cols-2 md:grid-cols-3 gap-4 p-4 bg-muted/50 rounded-lg">
+                  <div>
+                    <p className="text-xs text-muted-foreground">Total Amount</p>
+                    <p className="text-lg font-semibold">
+                      KSh {reportData.reduce((sum, row) => sum + (parseFloat(row.total_amount) || 0), 0).toFixed(2)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-muted-foreground">Total Invoices</p>
+                    <p className="text-lg font-semibold">{reportData.length}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-muted-foreground">Pending</p>
+                    <p className="text-lg font-semibold">
+                      {reportData.filter(row => row.status === 'pending' || row.status === 'unpaid').length}
+                    </p>
+                  </div>
+                </div>
+              )}
+              
+              {/* Data Table */}
+              <div className="border rounded-lg overflow-hidden">
+                <div className="overflow-auto max-h-[400px]">
+                  <Table>
+                    <TableHeader className="sticky top-0 bg-muted z-10">
+                      <TableRow>
+                        {reportConfig?.columns.map((col) => (
+                          <TableHead key={col.key} className="font-semibold whitespace-nowrap">
+                            {col.header}
+                          </TableHead>
+                        ))}
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {reportData.slice(0, 100).map((row, idx) => (
+                        <TableRow key={idx} className="hover:bg-muted/50">
+                          {reportConfig?.columns.map((col) => (
+                            <TableCell key={col.key} className="whitespace-nowrap">
+                              {formatCellValue(row[col.key], col.key)}
+                            </TableCell>
+                          ))}
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+                {reportData.length > 100 && (
+                  <div className="text-center py-3 text-xs text-muted-foreground bg-muted/50 border-t">
+                    Showing first 100 of {reportData.length} records • Export to download all data
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </CardContent>
